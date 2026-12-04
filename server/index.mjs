@@ -63,6 +63,17 @@ const TRUST_PROXY = process.env.TRUST_PROXY || 'loopback, linklocal, uniquelocal
 app.set('trust proxy', /^\d+$/.test(TRUST_PROXY) ? Number(TRUST_PROXY) : TRUST_PROXY === 'true' ? true : TRUST_PROXY);
 app.use(securityHeadersMiddleware);
 app.use(strictCorsMiddleware);
+// Corpo de requisição comprimido em Brotli (Content-Encoding: br) é recusado antes de ser lido:
+// o decodificador Brotli do Node (1.0.3 a 1.2.0) tem falha crítica (CVE-2026-111497, "node2shell").
+// Navegador, WhatsApp, Meta e Pix não mandam corpo comprimido; só gzip/deflate continuam aceitos.
+app.use((req, res, next) => {
+  const enc = String(req.headers['content-encoding'] || '').toLowerCase().split(',').map((x) => x.trim()).filter(Boolean);
+  if (enc.some((e) => !['identity', 'gzip', 'x-gzip', 'deflate'].includes(e))) {
+    res.setHeader('Connection', 'close');
+    return res.status(415).json({ ok: false, error: 'Codificação de corpo não aceita.' });
+  }
+  next();
+});
 const captureTrackingBody = (req, _res, buffer) => {
   if (req.path === '/t/collect') req.trackingRawBody = buffer;
   if (req.path === '/api/whatsapp/webhook') req.rawBody = buffer; // assinatura da Meta é sobre os bytes crus
@@ -90,8 +101,22 @@ app.post('/api/mcp/rotate-token', (_req, res) => {
 });
 
 // --- Static audio & media files (TTS / mic recordings / photos) ---
-app.use('/api/audio', express.static(AUDIO_DIR));
-app.use('/api/media', express.static(MEDIA_DIR));
+// Arquivos que chegaram de fora: abertos numa "caixa de areia" (sem script, sem formulário, sem página),
+// e o que não é foto ou áudio é sempre baixado, nunca aberto no navegador com a sessão do atendente.
+const INLINE_MEDIA = /\.(jpe?g|png|webp|ogg|mp3|m4a|wav|webm)$/i;
+const mediaStaticOptions = {
+  dotfiles: 'deny',
+  index: false,
+  redirect: false,
+  setHeaders(res, filePath) {
+    res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'; media-src 'self'; sandbox");
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    if (!INLINE_MEDIA.test(filePath)) res.setHeader('Content-Disposition', 'attachment');
+  },
+};
+app.use('/api/audio', express.static(AUDIO_DIR, mediaStaticOptions));
+app.use('/api/media', express.static(MEDIA_DIR, mediaStaticOptions));
 
 // --- Rastreamento de origem (UTM / gclid) + Base de clientes ---
 registerTrackingRoutes(app, {
